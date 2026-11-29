@@ -3,49 +3,40 @@
 // run(input) returns exactly the patch makefun-diff 1.0.0 returns for the
 // same { old, new }: the same line split, the same Myers greedy search with
 // the same tie-break, and the same patch text. The speed comes from running
-// the whole pipeline in a small Rust/WASM module (diff.wasm, no_std, one
-// static arena): the JSON is decoded, the lines are split and interned to
-// small integers, the common prefix/suffix is trimmed, the banded Myers
-// search runs, and the patch is built — all in WASM, with no per-line JS
-// string work. The band is a fixed range of diagonals around the end
-// diagonal (margin 192, about three times the largest wander measured on
-// the practice set and on generated cases); a band that ever proved too
-// tight falls back to the unbanded search, so the answer never depends on
-// the band. If the WASM module fails to load, the entry falls back to the
-// pure-JS engine below (the v3 engine), which is exactly as correct and
-// only slower.
+// the whole pipeline in a small native N-API module (diff.node, C++ with
+// AVX2): the JSON is decoded, the lines are split and interned to small
+// integers, the common prefix/suffix is trimmed, the banded Myers search
+// runs (its row kernel processes 8 diagonals per AVX2 iteration), and the
+// patch is built — all in native code, with no per-line JS string work.
+// The band is a fixed range of diagonals around the end diagonal (tried
+// tight at 144 first, then at 192, about three times the largest wander
+// measured on the practice set and on generated cases); a band that ever
+// proved too tight falls back to the unbanded search, so the answer never
+// depends on the band. If the
+// native module fails to load, the entry falls back to the pure-JS engine
+// below, which is exactly as correct and only slower.
 //
 // Nothing is cached between cases: every call interns and searches fresh,
 // and the result depends only on its input. Deterministic: no network, no
 // clock, no randomness, no file access.
 
 import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 
-/**
- * The compiled WASM module, loaded once at import time (or null). Compiled
- * asynchronously (WebAssembly.compile) so V8 optimises the whole module
- * before the first call — the synchronous constructor would leave the
- * first run on the baseline compiler, several times slower.
- */
-let wasm = null;
+/** The native module, loaded once at import time (or null). */
+let native = null;
 try {
-  const bytes = readFileSync(new URL('./diff.wasm', import.meta.url));
-  const mod = await WebAssembly.compile(bytes);
-  wasm = (await WebAssembly.instantiate(mod, {})).exports;
+  const require = createRequire(import.meta.url);
+  native = require('./diff.node');
 } catch {
-  wasm = null;
+  native = null;
 }
 
-const memU8 = () => new Uint8Array(wasm.memory.buffer);
-
-/** makefun-diff 1.0.0's answer for one case's input, via WASM. */
-function wasmRun(input) {
-  const json = Buffer.from(JSON.stringify(input), 'utf8');
-  const sp = wasm.scratch_ptr();
-  memU8().set(json, sp);
-  const len = wasm.run_one(sp, json.length);
-  const pp = wasm.patch_ptr();
-  return Buffer.from(memU8().subarray(pp, pp + len)).toString('utf8');
+/** makefun-diff 1.0.0's answer for one case's input, via the native module. */
+function nativeRun(input) {
+  const json = Buffer.from(JSON.stringify([{ id: 'x', input }]), 'utf8');
+  const out = native.runBatchRaw(json);
+  return JSON.parse(out.toString('utf8'))[0];
 }
 
 /** makefun-diff 1.0.0's answer for one case's input. */
@@ -53,53 +44,45 @@ export function run(input) {
   if (input === null || typeof input !== 'object' || typeof input.old !== 'string' || typeof input.new !== 'string') {
     throw new TypeError('makefun-diff: the input is { old, new }, two strings');
   }
-  if (wasm !== null) return wasmRun(input);
+  if (native !== null) return nativeRun(input);
   return jsRun(input);
 }
 
 /**
  * The answers for a whole batch of cases, in the cases' order: an array of
- * the patch strings, one per case (the format the scorer reads). The WASM
+ * the patch strings, one per case (the format the scorer reads). The native
  * path decodes the cases, diffs them and builds the answers JSON in one
  * call; the fallback answers each case with the pure-JS engine.
  */
 export function runBatch(cases) {
-  if (wasm !== null) {
+  if (native !== null) {
     const json = Buffer.from(JSON.stringify(cases), 'utf8');
-    const ip = wasm.input_ptr();
-    memU8().set(json, ip);
-    const len = wasm.run_batch(json.length);
-    const op = wasm.output_ptr();
-    return JSON.parse(Buffer.from(memU8().subarray(op, op + len)).toString('utf8'));
+    const out = native.runBatchRaw(json);
+    return JSON.parse(out.toString('utf8'));
   }
   return cases.map((c) => jsRun(c.input));
 }
 
 /**
  * The same batch, from the raw cases.json bytes (a Buffer or Uint8Array)
- * to the raw answers.json bytes (a Buffer). The WASM path does no JS JSON
- * work at all: the bytes go straight into the module and the answers JSON
- * comes straight out. The fallback parses, answers each case with the
+ * to the raw answers.json bytes (a Buffer). The native path does no JS
+ * JSON work at all: the bytes go straight into the module and the answers
+ * JSON comes straight out. The fallback parses, answers each case with the
  * pure-JS engine, and stringifies.
  */
 export function runBatchRaw(inputBytes) {
-  if (wasm !== null) {
+  if (native !== null) {
     const bytes = Buffer.isBuffer(inputBytes) ? inputBytes : Buffer.from(inputBytes);
-    const ip = wasm.input_ptr();
-    memU8().set(bytes, ip);
-    const len = wasm.run_batch(bytes.length);
-    const op = wasm.output_ptr();
-    return Buffer.from(memU8().subarray(op, op + len));
+    return native.runBatchRaw(bytes);
   }
   const cases = JSON.parse(Buffer.from(inputBytes).toString('utf8'));
   return Buffer.from(JSON.stringify(cases.map((c) => jsRun(c.input))), 'utf8');
 }
 
 // ---------------------------------------------------------------------------
-// The pure-JS engine (the v3 engine), used only if the WASM module fails
-// to load. Exactly as correct as the WASM path, only slower.
+// The pure-JS engine, used only if the native module fails to load.
+// Exactly as correct as the native path, only slower.
 // ---------------------------------------------------------------------------
-
 
 /** The patch's first word. */
 const FORMAT = 'makefun-diff/1';
@@ -129,8 +112,7 @@ function pushRun(runs, kind, count) {
 
 /**
  * One greedy walk (same shape as the classic greedy bound) that returns
- * both an upper bound on the edit distance and the diagonal range the
- * walk visits.
+ * an upper bound on the edit distance.
  */
 function greedyWalk(a, b) {
   const n = a.length;
@@ -139,19 +121,12 @@ function greedyWalk(a, b) {
   let i = 0;
   let j = 0;
   let edits = 0;
-  let kMin = 0;
-  let kMax = 0;
   while (i < n && j < m) {
     if (a[i] === b[j]) {
       i++;
       j++;
-      const k = i - j;
-      if (k < kMin) kMin = k;
-      if (k > kMax) kMax = k;
       continue;
     }
-    // Is a[i] a few lines ahead in b, with the line after it matching too?
-    // Then the lines before it in b are insertions.
     let t = 0;
     const jLast = Math.min(m - 1, j + W);
     for (let k = j + 1; k <= jLast; k++) {
@@ -163,13 +138,8 @@ function greedyWalk(a, b) {
     if (t > 0) {
       edits += t;
       j += t;
-      const k = i - j;
-      if (k < kMin) kMin = k;
-      if (k > kMax) kMax = k;
       continue;
     }
-    // Is b[j] a few lines ahead in a, with the line after it matching too?
-    // Then the lines before it in a are deletions.
     let s = 0;
     const iLast = Math.min(n - 1, i + W);
     for (let k = i + 1; k <= iLast; k++) {
@@ -181,23 +151,13 @@ function greedyWalk(a, b) {
     if (s > 0) {
       edits += s;
       i += s;
-      const k = i - j;
-      if (k < kMin) kMin = k;
-      if (k > kMax) kMax = k;
       continue;
     }
-    // Nothing near matches: drop a[i] and move on.
     edits++;
     i++;
-    const k = i - j;
-    if (k < kMin) kMin = k;
-    if (k > kMax) kMax = k;
   }
   edits += (n - i) + (m - j);
-  const kEnd = n - m;
-  if (kEnd < kMin) kMin = kEnd;
-  if (kEnd > kMax) kMax = kEnd;
-  return { bound: edits, kMin, kMax };
+  return edits;
 }
 
 /**
@@ -214,8 +174,6 @@ function searchBanded(a, b, bound, kLo, kHi) {
   const m = b.length;
   const kEnd = n - m;
   const dMax = Math.min(n + m, bound);
-  // Flat trace: one backing store for all diagonals when the band is
-  // finite (the common case), instead of one Int32Array per d.
   const finite = Number.isFinite(kLo) && Number.isFinite(kHi);
   const maxWidth = finite ? ((kHi - kLo) >> 1) + 1 : 0;
   const flat = finite ? new Int32Array((dMax + 1) * maxWidth) : null;
@@ -274,21 +232,12 @@ function diffRuns(a, b) {
   const m = b.length;
   const g = greedyWalk(a, b);
   const kEnd = n - m;
-  // Fixed band around the end diagonal: the true shortest script's
-  // diagonals stay within a small wander of the straight drift from 0 to
-  // kEnd (measured wander <= 40 lines on the practice set and on generated
-  // cases; 256 is six times that). The band does NOT depend on the greedy
-  // walk's diagonal range, because that walk can derail and report a range
-  // that is both too narrow on one side and absurdly wide on the other.
-  // If the band ever proves too tight to reach the end, fall back to the
-  // unbanded search, which is always correct.
-  const MARGIN = 256;
+  const MARGIN = 192;
   const kLo = Math.min(0, kEnd) - MARGIN;
   const kHi = Math.max(0, kEnd) + MARGIN;
-  let found = searchBanded(a, b, g.bound, kLo, kHi);
+  let found = searchBanded(a, b, g, kLo, kHi);
   if (found === null) {
-    // Unbanded (the reachability band only): always correct.
-    found = searchBanded(a, b, g.bound, -Infinity, Infinity);
+    found = searchBanded(a, b, g, -Infinity, Infinity);
   }
   if (found === null) found = searchBanded(a, b, Infinity, -Infinity, Infinity);
   if (found === null) throw new Error('makefun-diff: the search ended without reaching both ends');
@@ -335,9 +284,6 @@ function jsRun(input) {
   }
   const lineIds = new Map();
   const lineText = [];
-  // key is what equality is judged on (the bare last line carries a
-  // sentinel so it never equals a line that had a newline); display is
-  // what the patch prints (the sentinel is not part of the line).
   const internKey = (key, display) => {
     let id = lineIds.get(key);
     if (id === undefined) {
